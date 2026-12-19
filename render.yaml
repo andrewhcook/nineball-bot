@@ -45,12 +45,12 @@ services:
         value: "true"
       # Copy exact values from nine_ball_game/src/lib.rs
       - key: TABLE_WIDTH
-        value: "0.68"
+        value: "0.72009"
       - key: TABLE_LENGTH
-        value: "1.36"
+        value: "1.44018"
       - key: STANDARD_BALL_RADIUS
-        value: "0.028575"
+        value: "0.0285"
       - key: CUE_BALL_RADIUS
-        value: "0.028575"
+        value: "0.0285635"
       - key: WALL_HALF_THICKNESS
         value: "0.02"
