@@ -10,6 +10,8 @@ use tracing::{info, warn};
 pub async fn play_match(
     ticket: MatchTicket,
     default_seat: WhoseMove,
+    bot_name: String,
+    skill: f32,
     cfg: Config,
 ) -> Result<()> {
     let sep = if ticket.gateway_url.contains('?') { "&" } else { "?" };
@@ -19,6 +21,7 @@ pub async fn play_match(
     let mut seat_confirmed = ticket.seat.is_some();
 
     info!(
+        bot = %bot_name,
         match_id = %ticket.match_id,
         ?my_seat,
         seat_confirmed,
@@ -43,6 +46,7 @@ pub async fn play_match(
             Ok(s) => s,
             Err(err) => {
                 warn!(
+                    bot = %bot_name,
                     ?err,
                     len = bytes.len(),
                     "Failed to deserialize bincode GameState"
@@ -52,16 +56,20 @@ pub async fn play_match(
         };
 
         if !logged_first_state {
-            let cue_pos = state.balls.iter().find(|b| b.is_cue).map(|b| b.position);
             info!(
+                bot = %bot_name,
                 match_id = %ticket.match_id,
                 whose_move = ?state.whose_move,
                 phase = ?state.phase,
                 ball_count = state.balls.len(),
-                ?cue_pos,
                 "Received first GameState from game server"
             );
             logged_first_state = true;
+        }
+
+        if state.phase == GamePhase::GameEnded {
+            info!(bot = %bot_name, match_id = %ticket.match_id, "Match ended cleanly");
+            break;
         }
 
         if state.whose_move != my_seat {
@@ -82,6 +90,7 @@ pub async fn play_match(
                         seat_confirmed = true;
                         last_placement_sent = None;
                         info!(
+                            bot = %bot_name,
                             match_id = %ticket.match_id,
                             ?my_seat,
                             "Placement ignored by server; switching assumed seat"
@@ -91,7 +100,7 @@ pub async fn play_match(
                 }
 
                 let pos = choose_ball_in_hand(&state, &cfg.table);
-                info!(match_id = %ticket.match_id, ?pos, "Sending BallPlacement");
+                info!(bot = %bot_name, match_id = %ticket.match_id, ?pos, "Sending BallPlacement");
                 let msg = ClientMessage::BallPlacement {
                     position: pos,
                     token: ticket.handoff_token.clone(),
@@ -108,12 +117,12 @@ pub async fn play_match(
                     if sent_at.elapsed() < Duration::from_secs(2) {
                         continue;
                     }
-                    // If our shot did not move the server to InMotion, our seat guess was flipped.
                     if !seat_confirmed {
                         my_seat = my_seat.opposite();
                         seat_confirmed = true;
                         last_shot_sent = None;
                         info!(
+                            bot = %bot_name,
                             match_id = %ticket.match_id,
                             ?my_seat,
                             "Shot ignored by server; switching assumed seat"
@@ -122,19 +131,18 @@ pub async fn play_match(
                     }
                 }
 
-                // Wait until cue ball drops to the felt after BallPlacement (server spawns at y + 2.0)
                 let Some(cue) = state.balls.iter().find(|b| b.is_cue) else {
                     continue;
                 };
-                // Server spawns BallPlacement at y + 2.0; any y < 0.5 with near-zero velocity is on the felt
-                let cue_on_felt = cue.position.y < 0.5
-                    && cue.velocity.length_squared() < 0.0025;
-                let all_settled = state
+
+                let objects_settled = state
                     .balls
                     .iter()
+                    .filter(|b| !b.is_cue)
                     .all(|b| b.velocity.length_squared() < 0.0025);
+                let cue_horiz_settled = cue.velocity.x.hypot(cue.velocity.z) < 0.05;
 
-                if !cue_on_felt || !all_settled {
+                if !objects_settled || !cue_horiz_settled {
                     turn_ready_since = None;
                     continue;
                 }
@@ -144,8 +152,13 @@ pub async fn play_match(
                     continue;
                 }
 
-                if let Some(shot) = compute_shot(&state, &cfg.table, cfg.bot_skill) {
+                if cue.position.y > cfg.table.cue_radius * 2.2 {
+                    continue;
+                }
+
+                if let Some(shot) = compute_shot(&state, &cfg.table, skill) {
                     info!(
+                        bot = %bot_name,
                         match_id = %ticket.match_id,
                         dir = ?shot.direction,
                         power = shot.power,
