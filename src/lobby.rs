@@ -75,16 +75,24 @@ impl LobbyOrchestrator {
             .context("BOT_PASSWORD required when BOT_AUTH_TOKEN is unset")?;
 
         let url = format!("{}{}", self.cfg.site_base_url, self.cfg.auth_login_path);
-        let resp = self
-            .http
+        let login_http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?;
+
+        let resp = login_http
             .post(&url)
-            .json(&serde_json::json!({ "email": email, "password": password }))
+            .form(&[("email", email.as_str()), ("password", password.as_str())])
             .send()
             .await?
             .error_for_status()?;
 
-        // Check `Set-Cookie: token=...` first, then fall back to JSON `{ "token": "..." }`
-        let cookie_tok = resp.cookies().find(|c| c.name() == "token").map(|c| c.value().to_string());
+        // Check `Set-Cookie: token=...` first (handles 200 or 302/303 form redirects),
+        // then fall back to JSON `{ "token": "..." }`
+        let cookie_tok = resp
+            .cookies()
+            .find(|c| c.name() == "token")
+            .map(|c| c.value().to_string());
         let token = if let Some(t) = cookie_tok {
             t
         } else {
@@ -286,31 +294,13 @@ impl LobbyOrchestrator {
     /// Fetches `/lobby/browse` (which authenticates via the `token` cookie in `lobby.rs`)
     /// and extracts the first open searching match UUID rendered in the lobby table.
     async fn find_open_lobby_match_id(&self) -> Result<Option<String>> {
-        let url = format!("{}{}", self.cfg.site_base_url, self.cfg.auth_login_path);
-        let login_http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?;
-
-        let resp = login_http
-            .post(&url)
-            .form(&[("email", email.as_str()), ("password", password.as_str())])
+        let token = self.auth_token().await?;
+        let url = format!("{}{}", self.cfg.site_base_url, self.cfg.lobby_browse_path);
+        let resp = self
+            .with_auth(self.http.get(&url), &token)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
 
-        // Check `Set-Cookie: token=...` first (handles 200 or 302/303 form redirects),
-        // then fall back to JSON `{ "token": "..." }`
-        let cookie_tok = resp
-            .cookies()
-            .find(|c| c.name() == "token")
-            .map(|c| c.value().to_string());
-        let token = if let Some(t) = cookie_tok {
-            t
-        } else {
-            let body: LoginResponse = resp.json().await?;
-            body.token
-        };
         if !resp.status().is_success() {
             return Ok(None);
         }
