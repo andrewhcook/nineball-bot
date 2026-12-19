@@ -1,0 +1,56 @@
+services:
+  - type: web
+    name: nineball-bot
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: NINEBALL_BASE_URL
+        value: https://nine-ball.net
+      - key: BOT_USERNAME
+        sync: false
+      - key: BOT_AUTH_TOKEN
+        sync: false
+      - key: BOT_EMAIL
+        sync: false
+      - key: BOT_PASSWORD
+        sync: false
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: AUTH_LOGIN_PATH
+        value: /api/auth/login
+      - key: LOBBY_BROWSE_PATH
+        value: /lobby/browse
+      - key: MATCHMAKING_FIND_PATH
+        value: /api/matchmaking/find
+      - key: MATCHMAKING_STATUS_PATH
+        value: /api/matchmaking/status
+      - key: MATCHMAKING_JOIN_PATH
+        value: /api/matchmaking/join
+      - key: MATCHMAKING_LEAVE_PATH
+        value: /api/matchmaking/leave
+      - key: BOT_SKILL
+        value: "0.88"
+      - key: POLL_INTERVAL_SECS
+        value: "4"
+      - key: CHALLENGE_INTERVAL_SECS
+        value: "45"
+      - key: MAX_ACTIVE_GAMES
+        value: "2"
+      - key: SHOT_DELAY_MS
+        value: "1100"
+      - key: AUTO_ISSUE_CHALLENGES
+        value: "true"
+      - key: AUTO_JOIN_LOBBY
+        value: "true"
+      # Copy exact values from nine_ball_game/src/lib.rs
+      - key: TABLE_WIDTH
+        value: "0.68"
+      - key: TABLE_LENGTH
+        value: "1.36"
+      - key: STANDARD_BALL_RADIUS
+        value: "0.028575"
+      - key: CUE_BALL_RADIUS
+        value: "0.028575"
+      - key: WALL_HALF_THICKNESS
+        value: "0.02"
