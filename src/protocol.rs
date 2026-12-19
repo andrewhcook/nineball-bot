@@ -1,8 +1,6 @@
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-/// Mirror of `nine_ball_game::WhoseMove`.
-/// IMPORTANT: `bincode` encodes enums by variant index; verify order against `nine_ball_game/src/lib.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WhoseMove {
     Player1,
@@ -18,19 +16,15 @@ impl WhoseMove {
     }
 }
 
-/// Mirror of `nine_ball_game::GamePhase`.
-/// IMPORTANT: verify variant order against `nine_ball_game/src/lib.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GamePhase {
     PreShot,
+    BallInHand,
     InMotion,
     PostShot,
-    BallInHand,
     GameEnded,
 }
 
-/// Mirror of `nine_ball_game::BallData`.
-/// IMPORTANT: verify field order against `nine_ball_game/src/lib.rs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BallData {
     pub number: u32,
@@ -40,20 +34,20 @@ pub struct BallData {
     pub is_cue: bool,
 }
 
-/// Mirror of `nine_ball_game::GameState`.
-/// IMPORTANT: verify field order against `nine_ball_game/src/lib.rs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
-    pub whose_move: WhoseMove,
+    pub balls: Vec<BallData>,
     pub phase: GamePhase,
     pub should_show_shot_controls: bool,
-    pub balls: Vec<BallData>,
+    pub whose_move: WhoseMove,
 }
 
-/// Mirror of `nine_ball_game::ClientMessage`.
-/// IMPORTANT: verify variant order against `nine_ball_game/src/lib.rs`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMessage {
+    Join {
+        name: String,
+    },
     Shot {
         power: f32,
         direction: Vec3,
@@ -75,6 +69,7 @@ pub struct MatchTicket {
     pub gateway_url: String,
     #[serde(alias = "token", alias = "game_token")]
     pub handoff_token: String,
+    /// Optional seat hint ("player1" / "player2"). If omitted, the bot infers and auto-corrects.
     #[serde(default, alias = "role", alias = "player_role")]
     pub seat: Option<SeatLabel>,
 }
