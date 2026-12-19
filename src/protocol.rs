@@ -69,13 +69,12 @@ pub enum ClientMessage {
 /// Handoff ticket returned by Loco once a game server has been allocated for a match.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MatchTicket {
-    #[serde(alias = "id")]
+    #[serde(default, alias = "id")]
     pub match_id: String,
     #[serde(alias = "ws_url", alias = "server_url", alias = "url")]
     pub gateway_url: String,
     #[serde(alias = "token", alias = "game_token")]
     pub handoff_token: String,
-    /// Optional seat hint ("player1" / "player2"). If omitted, the bot infers and auto-corrects.
     #[serde(default, alias = "role", alias = "player_role")]
     pub seat: Option<SeatLabel>,
 }

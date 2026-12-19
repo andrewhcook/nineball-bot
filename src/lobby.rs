@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::game_client::play_match;
 use crate::protocol::{MatchTicket, SeatLabel, WhoseMove};
 use anyhow::{Context, Result};
-use reqwest::header::{AUTHORIZATION, COOKIE};
+use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -17,16 +17,18 @@ struct LoginResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct StatusResponse {
+struct LobbyListItem {
+    id: String,
+    host_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JoinGameResponse {
+    gateway_url: String,
+    handoff_token: String,
     #[serde(default)]
-    status: String,
-    #[serde(default, alias = "id")]
     match_id: Option<String>,
-    #[serde(default, alias = "ws_url", alias = "server_url", alias = "url")]
-    gateway_url: Option<String>,
-    #[serde(default, alias = "token", alias = "game_token")]
-    handoff_token: Option<String>,
-    #[serde(default, alias = "role", alias = "player_role")]
+    #[serde(default)]
     seat: Option<SeatLabel>,
 }
 
@@ -43,6 +45,7 @@ impl LobbyOrchestrator {
     pub fn new(cfg: Config) -> Result<Self> {
         let http = Client::builder()
             .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
 
@@ -56,8 +59,6 @@ impl LobbyOrchestrator {
         })
     }
 
-    /// Returns the raw JWT used in both `Cookie: token=<jwt>` (checked by `lobby.rs`)
-    /// and `Authorization: Bearer <jwt>` (checked by Loco JWT API extractors).
     async fn auth_token(&self) -> Result<String> {
         if let Some(tok) = self.token.read().await.clone() {
             return Ok(tok);
@@ -75,29 +76,33 @@ impl LobbyOrchestrator {
             .context("BOT_PASSWORD required when BOT_AUTH_TOKEN is unset")?;
 
         let url = format!("{}{}", self.cfg.site_base_url, self.cfg.auth_login_path);
-        let login_http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?;
-
-        let resp = login_http
+        let resp = self
+            .http
             .post(&url)
             .form(&[("email", email.as_str()), ("password", password.as_str())])
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
 
-        // Check `Set-Cookie: token=...` first (handles 200 or 302/303 form redirects),
-        // then fall back to JSON `{ "token": "..." }`
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        // Loco's `auth.rs` sets `Set-Cookie: token=<jwt>` and returns a 303/302 Redirect to /lobby
         let cookie_tok = resp
             .cookies()
             .find(|c| c.name() == "token")
             .map(|c| c.value().to_string());
+
         let token = if let Some(t) = cookie_tok {
             t
-        } else {
+        } else if status.is_success() {
             let body: LoginResponse = resp.json().await?;
             body.token
+        } else {
+            anyhow::bail!("login failed: status={status}, location={location:?}");
         };
 
         *self.token.write().await = Some(token.clone());
@@ -110,7 +115,7 @@ impl LobbyOrchestrator {
             .header(AUTHORIZATION, format!("Bearer {token}"))
     }
 
-    /// Issues an open challenge / enters matchmaking via Loco's `find` handler.
+    /// Calls `POST /api/matchmaking/find` (triggers `MatchmakingWorker::perform_later`).
     pub async fn issue_open_challenge(&self) -> Result<Option<MatchTicket>> {
         let token = self.auth_token().await?;
         let url = format!("{}{}", self.cfg.site_base_url, self.cfg.matchmaking_find_path);
@@ -118,22 +123,26 @@ impl LobbyOrchestrator {
             .with_auth(self.http.post(&url), &token)
             .json(&serde_json::json!({}))
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
 
+        let status = resp.status();
         let text = resp.text().await?;
+        info!(%url, %status, body = %text, "Response from matchmaking find");
+
+        if !status.is_success() {
+            anyhow::bail!("matchmaking find failed: status={status}, body={text}");
+        }
+
         if let Ok(ticket) = serde_json::from_str::<MatchTicket>(&text) {
             *self.searching.write().await = false;
-            info!(match_id = %ticket.match_id, "Paired immediately on challenge creation");
             return Ok(Some(ticket));
         }
 
         *self.searching.write().await = true;
-        info!("Posted open challenge / entered matchmaking queue");
         Ok(None)
     }
 
-    /// Joins a specific open match from `/lobby/browse` via Loco's `join` handler.
+    /// Joins a specific open match from `GET /api/matchmaking/list` via `POST /api/matchmaking/join`.
     pub async fn join_open_challenge(&self, match_id: &str) -> Result<Option<MatchTicket>> {
         let token = self.auth_token().await?;
         let url = format!("{}{}", self.cfg.site_base_url, self.cfg.matchmaking_join_path);
@@ -142,33 +151,35 @@ impl LobbyOrchestrator {
             .with_auth(self.http.post(&url), &token)
             .json(&serde_json::json!({ "match_id": match_id }))
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
 
+        let status = resp.status();
         let text = resp.text().await?;
-        if let Ok(ticket) = serde_json::from_str::<MatchTicket>(&text) {
-            info!(match_id = %ticket.match_id, "Joined open lobby match");
-            return Ok(Some(ticket));
+        info!(%url, %status, body = %text, "Response from matchmaking join");
+
+        if !status.is_success() {
+            anyhow::bail!("matchmaking join failed: status={status}, body={text}");
         }
 
-        // Some implementations return status without immediate ticket; polling status will pick it up
-        info!(match_id, "Requested join for open lobby match");
-        Ok(None)
+        let joined: JoinGameResponse = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse join response: {text}"))?;
+
+        Ok(Some(MatchTicket {
+            match_id: joined.match_id.unwrap_or_else(|| match_id.to_string()),
+            gateway_url: joined.gateway_url,
+            handoff_token: joined.handoff_token,
+            seat: joined.seat,
+        }))
     }
 
-    /// Leaves the matchmaking queue cleanly.
     pub async fn leave_queue(&self) -> Result<()> {
         let token = self.auth_token().await?;
         let url = format!("{}{}", self.cfg.site_base_url, self.cfg.matchmaking_leave_path);
-        let _ = self
-            .with_auth(self.http.post(&url), &token)
-            .send()
-            .await;
+        let _ = self.with_auth(self.http.post(&url), &token).send().await;
         *self.searching.write().await = false;
         Ok(())
     }
 
-    /// Spawns a concurrent binary WebSocket player task for a MatchTicket.
     pub async fn spawn_match(&self, ticket: MatchTicket, default_seat: WhoseMove) {
         {
             let mut active = self.active_matches.write().await;
@@ -219,13 +230,13 @@ impl LobbyOrchestrator {
             return Ok(());
         }
 
-        // 1. Check matchmaking status for an allocated match server ticket
+        // 1. Check `GET /api/matchmaking/status` for ready ticket or searching/idle text
         if let Some(ticket) = self.check_matchmaking_status().await? {
             self.spawn_match(ticket, WhoseMove::Player1).await;
             return Ok(());
         }
 
-        // 2. Optionally scan `/lobby/browse` for open human challenges to accept
+        // 2. Scan `GET /api/matchmaking/list` JSON for open human games to join
         if self.cfg.auto_join_lobby && !*self.searching.read().await {
             if let Some(open_id) = self.find_open_lobby_match_id().await? {
                 if !self.active_matches.read().await.contains(&open_id) {
@@ -264,98 +275,47 @@ impl LobbyOrchestrator {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await?;
+        let trimmed = text.trim().trim_matches('"');
+
+        if !status.is_success() {
+            warn!(%url, %status, body = %text, "Unexpected matchmaking status response");
             return Ok(None);
         }
 
-        let body: StatusResponse = match resp.json().await {
-            Ok(b) => b,
-            Err(_) => return Ok(None),
-        };
-
-        if let (Some(match_id), Some(gateway_url), Some(handoff_token)) =
-            (body.match_id, body.gateway_url, body.handoff_token)
-        {
-            return Ok(Some(MatchTicket {
-                match_id,
-                gateway_url,
-                handoff_token,
-                seat: body.seat,
-            }));
-        }
-
-        if body.status.eq_ignore_ascii_case("searching") {
+        if trimmed.eq_ignore_ascii_case("searching") {
             *self.searching.write().await = true;
+            return Ok(None);
         }
 
-        Ok(None)
+        if trimmed.eq_ignore_ascii_case("idle") || trimmed.eq_ignore_ascii_case("finished") {
+            *self.searching.write().await = false;
+            return Ok(None);
+        }
+
+        // Ready game: Loco returns `format::json(game)`
+        let ticket: MatchTicket = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse ready MatchTicket from status: {text}"))?;
+
+        *self.searching.write().await = false;
+        Ok(Some(ticket))
     }
 
-    /// Fetches `/lobby/browse` (which authenticates via the `token` cookie in `lobby.rs`)
-    /// and extracts the first open searching match UUID rendered in the lobby table.
+    /// Calls `GET /api/matchmaking/list` (same JSON endpoint `lobby_browse.html` uses).
     async fn find_open_lobby_match_id(&self) -> Result<Option<String>> {
-        let token = self.auth_token().await?;
-        let url = format!("{}{}", self.cfg.site_base_url, self.cfg.lobby_browse_path);
-        let resp = self
-            .with_auth(self.http.get(&url), &token)
-            .send()
-            .await?;
-
+        let url = format!("{}/api/matchmaking/list", self.cfg.site_base_url);
+        let resp = self.http.get(&url).send().await?;
         if !resp.status().is_success() {
             return Ok(None);
         }
 
-        let html = resp.text().await?;
-        // Avoid joining our own hosted game if BOT_USERNAME is set
-        if let Some(bot_name) = &self.cfg.bot_username {
-            if html.contains(bot_name) && count_uuids(&html) <= 1 {
-                return Ok(None);
-            }
-        }
+        let games: Vec<LobbyListItem> = resp.json().await?;
+        let bot_name = self.cfg.bot_username.as_deref();
 
-        Ok(extract_first_uuid(&html))
+        Ok(games
+            .into_iter()
+            .find(|g| bot_name.map_or(true, |name| !g.host_name.eq_ignore_ascii_case(name)))
+            .map(|g| g.id))
     }
-}
-
-fn is_hex(b: u8) -> bool {
-    b.is_ascii_hexdigit()
-}
-
-/// Zero-dependency UUIDv4 scanner (`8-4-4-4-12` hex) for extracting `match_req.match_id`
-/// from `home/lobby_browse.html` (e.g., `data-match-id="..."` or `joinMatch('...')`).
-fn extract_first_uuid(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 36 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 36 {
-        let s = &bytes[i..i + 36];
-        if s[8] == b'-'
-            && s[13] == b'-'
-            && s[18] == b'-'
-            && s[23] == b'-'
-            && s[0..8].iter().all(|&b| is_hex(b))
-            && s[9..13].iter().all(|&b| is_hex(b))
-            && s[14..18].iter().all(|&b| is_hex(b))
-            && s[19..23].iter().all(|&b| is_hex(b))
-            && s[24..36].iter().all(|&b| is_hex(b))
-        {
-            return std::str::from_utf8(s).ok().map(str::to_string);
-        }
-    }
-    None
-}
-
-fn count_uuids(text: &str) -> usize {
-    let mut count = 0;
-    let mut rest = text;
-    while let Some(found) = extract_first_uuid(rest) {
-        count += 1;
-        if let Some(pos) = rest.find(&found) {
-            rest = &rest[pos + 36..];
-        } else {
-            break;
-        }
-    }
-    count
 }
