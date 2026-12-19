@@ -11,15 +11,14 @@ use axum::{
     Json, Router,
 };
 use config::Config;
-use lobby::LobbyOrchestrator;
-use protocol::{MatchTicket, WhoseMove};
+use lobby::{BotPool, BotStatusView};
+use protocol::MatchTicket;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use tracing::info;
 
 #[derive(Deserialize)]
 struct TriggerChallenge {
-    /// If provided, joins this specific open match_id; otherwise posts a new open challenge.
     match_id: Option<String>,
 }
 
@@ -37,65 +36,51 @@ async fn health() -> &'static str {
     "ok"
 }
 
+async fn status(State(pool): State<BotPool>) -> Json<Vec<BotStatusView>> {
+    Json(pool.status_snapshot().await)
+}
+
 async fn manual_challenge(
-    State(lobby): State<LobbyOrchestrator>,
+    State(pool): State<BotPool>,
     headers: HeaderMap,
     Json(body): Json<TriggerChallenge>,
 ) -> StatusCode {
-    if !check_api_key(&lobby.cfg.admin_api_key, &headers) {
+    if !check_api_key(&pool.cfg.admin_api_key, &headers) {
         return StatusCode::UNAUTHORIZED;
     }
-
-    let result = match body.match_id {
-        Some(ref id) => lobby
-            .join_open_challenge(id)
-            .await
-            .map(|t| (t, WhoseMove::Player2)),
-        None => lobby
-            .issue_open_challenge()
-            .await
-            .map(|t| (t, WhoseMove::Player1)),
-    };
-
-    match result {
-        Ok((Some(ticket), default_seat)) => {
-            lobby.spawn_match(ticket, default_seat).await;
-            StatusCode::ACCEPTED
-        }
-        Ok((None, _)) => StatusCode::ACCEPTED,
-        Err(_) => StatusCode::BAD_GATEWAY,
+    match pool.trigger_manual_challenge(body.match_id).await {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(_) => StatusCode::CONFLICT,
     }
 }
 
-/// Optional webhook endpoint: Loco can POST a MatchTicket directly when a match server starts.
 async fn join_match_webhook(
-    State(lobby): State<LobbyOrchestrator>,
+    State(pool): State<BotPool>,
     headers: HeaderMap,
     Json(ticket): Json<MatchTicket>,
 ) -> StatusCode {
-    if !check_api_key(&lobby.cfg.admin_api_key, &headers) {
+    if !check_api_key(&pool.cfg.admin_api_key, &headers) {
         return StatusCode::UNAUTHORIZED;
     }
-    lobby.spawn_match(ticket, WhoseMove::Player2).await;
-    StatusCode::ACCEPTED
+    match pool.accept_pushed_ticket(ticket).await {
+        Ok(()) => StatusCode::ACCEPTED,
+        Err(_) => StatusCode::CONFLICT,
+    }
 }
 
 async fn leave_queue_handler(
-    State(lobby): State<LobbyOrchestrator>,
+    State(pool): State<BotPool>,
     headers: HeaderMap,
 ) -> StatusCode {
-    if !check_api_key(&lobby.cfg.admin_api_key, &headers) {
+    if !check_api_key(&pool.cfg.admin_api_key, &headers) {
         return StatusCode::UNAUTHORIZED;
     }
-    match lobby.leave_queue().await {
-        Ok(()) => StatusCode::OK,
-        Err(_) => StatusCode::BAD_GATEWAY,
-    }
+    pool.leave_all_queues().await;
+    StatusCode::OK
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Ensure rustls uses the ring CryptoProvider across both reqwest and tokio-tungstenite
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()
@@ -107,19 +92,21 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = Config::from_env()?;
     let port = cfg.port;
-    let lobby = LobbyOrchestrator::new(cfg)?;
+    let bot_count = cfg.bots.len();
+    let pool = BotPool::new(cfg)?;
 
-    tokio::spawn(lobby.clone().run_forever());
+    tokio::spawn(pool.clone().run_forever());
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/status", get(status))
         .route("/challenge", post(manual_challenge))
         .route("/join", post(join_match_webhook))
         .route("/leave", post(leave_queue_handler))
-        .with_state(lobby);
+        .with_state(pool);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    info!(%addr, "Render control server listening");
+    info!(%addr, bot_count, "Render control server listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

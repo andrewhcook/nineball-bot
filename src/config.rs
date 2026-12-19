@@ -1,34 +1,42 @@
 use crate::protocol::TableDims;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use std::env;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BotCredential {
+    pub username: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    /// Optional per-bot skill override (0.0..=1.0). Defaults to `BOT_SKILL`.
+    #[serde(default)]
+    pub skill: Option<f32>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
     pub site_base_url: String,
-    pub bot_user_id: Option<String>,
-    pub bot_username: Option<String>,
-    pub bot_email: Option<String>,
-    pub bot_password: Option<String>,
-    /// Pre-issued JWT value stored in the `token` cookie used by nine-ball.net
-    pub bot_auth_token: Option<String>,
+    pub bots: Vec<BotCredential>,
     pub admin_api_key: Option<String>,
 
-    // Configurable Loco route paths so you can adjust without recompiling
+    // Configurable Loco route paths
     pub auth_login_path: String,
-    pub lobby_browse_path: String,
+    pub auth_current_path: String,
     pub matchmaking_find_path: String,
     pub matchmaking_status_path: String,
     pub matchmaking_join_path: String,
     pub matchmaking_leave_path: String,
+    pub matchmaking_list_path: String,
 
     // Behavior tuning
     pub poll_interval_secs: u64,
-    pub challenge_interval_secs: u64,
-    pub max_active_games: usize,
     pub shot_delay_ms: u64,
-    /// 1.0 = laser accurate, 0.85 = strong human-like player
-    pub bot_skill: f32,
+    pub default_skill: f32,
     pub auto_issue_challenges: bool,
     pub auto_join_lobby: bool,
 
@@ -56,6 +64,26 @@ impl Config {
                 .unwrap_or(default)
         };
 
+        let bots: Vec<BotCredential> = match env::var("BOTS_JSON") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str(&raw).context("BOTS_JSON must be a valid JSON array")?
+            }
+            _ => {
+                let single = BotCredential {
+                    username: env::var("BOT_USERNAME").unwrap_or_else(|_| "NineBallBot".into()),
+                    email: env::var("BOT_EMAIL").ok().filter(|s| !s.is_empty()),
+                    password: env::var("BOT_PASSWORD").ok().filter(|s| !s.is_empty()),
+                    auth_token: env::var("BOT_AUTH_TOKEN").ok().filter(|s| !s.is_empty()),
+                    skill: None,
+                };
+                vec![single]
+            }
+        };
+
+        if bots.is_empty() {
+            bail!("Configure at least one bot in BOTS_JSON or BOT_EMAIL/BOT_PASSWORD");
+        }
+
         Ok(Self {
             port: env::var("PORT")
                 .unwrap_or_else(|_| "10000".into())
@@ -65,17 +93,13 @@ impl Config {
                 .unwrap_or_else(|_| "https://nine-ball.net".into())
                 .trim_end_matches('/')
                 .to_string(),
-            bot_user_id: env::var("BOT_USER_ID").ok().filter(|s| !s.is_empty()),
-            bot_username: env::var("BOT_USERNAME").ok().filter(|s| !s.is_empty()),
-            bot_email: env::var("BOT_EMAIL").ok().filter(|s| !s.is_empty()),
-            bot_password: env::var("BOT_PASSWORD").ok().filter(|s| !s.is_empty()),
-            bot_auth_token: env::var("BOT_AUTH_TOKEN").ok().filter(|s| !s.is_empty()),
+            bots,
             admin_api_key: env::var("ADMIN_API_KEY").ok().filter(|s| !s.is_empty()),
 
             auth_login_path: env::var("AUTH_LOGIN_PATH")
                 .unwrap_or_else(|_| "/api/auth/login".into()),
-            lobby_browse_path: env::var("LOBBY_BROWSE_PATH")
-                .unwrap_or_else(|_| "/lobby/browse".into()),
+            auth_current_path: env::var("AUTH_CURRENT_PATH")
+                .unwrap_or_else(|_| "/api/auth/current".into()),
             matchmaking_find_path: env::var("MATCHMAKING_FIND_PATH")
                 .unwrap_or_else(|_| "/api/matchmaking/find".into()),
             matchmaking_status_path: env::var("MATCHMAKING_STATUS_PATH")
@@ -84,24 +108,20 @@ impl Config {
                 .unwrap_or_else(|_| "/api/matchmaking/join".into()),
             matchmaking_leave_path: env::var("MATCHMAKING_LEAVE_PATH")
                 .unwrap_or_else(|_| "/api/matchmaking/leave".into()),
+            matchmaking_list_path: env::var("MATCHMAKING_LIST_PATH")
+                .unwrap_or_else(|_| "/api/matchmaking/list".into()),
 
             poll_interval_secs: parse_u64("POLL_INTERVAL_SECS", 4),
-            challenge_interval_secs: parse_u64("CHALLENGE_INTERVAL_SECS", 45),
-            max_active_games: env::var("MAX_ACTIVE_GAMES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2),
             shot_delay_ms: parse_u64("SHOT_DELAY_MS", 1100),
-            bot_skill: parse_f32("BOT_SKILL", 0.88).clamp(0.0, 1.0),
+            default_skill: parse_f32("BOT_SKILL", 0.88).clamp(0.0, 1.0),
             auto_issue_challenges: parse_bool("AUTO_ISSUE_CHALLENGES", true),
             auto_join_lobby: parse_bool("AUTO_JOIN_LOBBY", true),
 
             table: TableDims {
-                table_width: parse_f32("TABLE_WIDTH", 0.68),
-                table_length: parse_f32("TABLE_LENGTH", 1.36),
-                ball_radius: parse_f32("STANDARD_BALL_RADIUS", 0.028575),
-                cue_radius: parse_f32("CUE_BALL_RADIUS", 0.028575),
-                // Matches WALL_DIMENSIONS.half_size.x = 0.02 in server/src/main.rs
+                table_width: parse_f32("TABLE_WIDTH", 1.3716 * 1.05 / 2.0),
+                table_length: parse_f32("TABLE_LENGTH", 1.3716 * 1.05),
+                ball_radius: parse_f32("STANDARD_BALL_RADIUS", 5.7 / 100.0 / 2.0),
+                cue_radius: parse_f32("CUE_BALL_RADIUS", 5.7127 / 100.0 / 2.0),
                 wall_half_thickness: parse_f32("WALL_HALF_THICKNESS", 0.02),
             },
         })
