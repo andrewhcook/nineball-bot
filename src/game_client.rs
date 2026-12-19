@@ -31,6 +31,7 @@ pub async fn play_match(
     let mut last_shot_sent: Option<Instant> = None;
     let mut last_placement_sent: Option<Instant> = None;
     let mut turn_ready_since: Option<Instant> = None;
+    let mut logged_first_state = false;
 
     while let Some(frame) = read.next().await {
         let msg = frame?;
@@ -50,9 +51,17 @@ pub async fn play_match(
             }
         };
 
-        if state.phase == GamePhase::GameEnded {
-            info!(match_id = %ticket.match_id, "Match ended cleanly");
-            break;
+        if !logged_first_state {
+            let cue_pos = state.balls.iter().find(|b| b.is_cue).map(|b| b.position);
+            info!(
+                match_id = %ticket.match_id,
+                whose_move = ?state.whose_move,
+                phase = ?state.phase,
+                ball_count = state.balls.len(),
+                ?cue_pos,
+                "Received first GameState from game server"
+            );
+            logged_first_state = true;
         }
 
         if state.whose_move != my_seat {
@@ -117,7 +126,8 @@ pub async fn play_match(
                 let Some(cue) = state.balls.iter().find(|b| b.is_cue) else {
                     continue;
                 };
-                let cue_on_felt = cue.position.y <= cfg.table.cue_radius * 1.8
+                // Server spawns BallPlacement at y + 2.0; any y < 0.5 with near-zero velocity is on the felt
+                let cue_on_felt = cue.position.y < 0.5
                     && cue.velocity.length_squared() < 0.0025;
                 let all_settled = state
                     .balls

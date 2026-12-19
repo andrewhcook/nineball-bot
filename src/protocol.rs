@@ -69,7 +69,7 @@ pub enum ClientMessage {
 /// Handoff ticket returned by Loco once a game server has been allocated for a match.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MatchTicket {
-    #[serde(default, alias = "id")]
+    #[serde(default)]
     pub match_id: String,
     #[serde(alias = "ws_url", alias = "server_url", alias = "url")]
     pub gateway_url: String,
